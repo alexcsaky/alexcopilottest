@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from typing import Optional
+from uuid import uuid4
+
+from src import capture, analyser, alerts, notifier
+from src.config import Config
+from src.cost import CostMeter, OPUS_47_RATES
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class SessionStatus:
+    running: bool = False
+    cycles: int = 0
+    last_alert_at: Optional[float] = None
+    last_error: Optional[str] = None
+    cost: float = 0.0
+
+
+_status_lock = threading.Lock()
+_status = SessionStatus()
+_stop_event = threading.Event()
+_worker_thread: Optional[threading.Thread] = None
+
+
+def get_status() -> SessionStatus:
+    with _status_lock:
+        return SessionStatus(
+            running=_status.running,
+            cycles=_status.cycles,
+            last_alert_at=_status.last_alert_at,
+            last_error=_status.last_error,
+            cost=_status.cost,
+        )
+
+
+def _update_status(**kwargs) -> None:
+    with _status_lock:
+        for k, v in kwargs.items():
+            setattr(_status, k, v)
+
+
+def cycle(state: dict, cost_meter: CostMeter, cfg: Config) -> dict:
+    """Run one capture -> analyse -> decide -> send sequence.
+
+    Each stage has its own error fence; no exception escapes this function.
+    State is mutated only AFTER a successful Telegram send.
+    """
+    cycle_id = uuid4().hex[:6]
+
+    try:
+        cap = capture.grab(cfg)
+    except Exception as e:
+        log.warning("capture failed (cycle=%s): %s", cycle_id, e)
+        _update_status(last_error=f"capture: {e}")
+        return state
+
+    try:
+        analysis = analyser.analyse(cap.b64, cfg)
+    except analyser.AnalyserAPIError as e:
+        log.warning("analyser API error (cycle=%s): %s", cycle_id, e)
+        _update_status(last_error=f"analyser: {e}")
+        return state
+
+    cost_meter.add(analysis.usage)
+    _update_status(
+        cycles=get_status().cycles + 1,
+        cost=cost_meter.total(),
+        last_error=None,
+    )
+
+    decision = alerts.decide(analysis, state, time.time(), cfg.repeat_after_seconds)
+
+    if decision.send_message is not None:
+        try:
+            notifier.send(decision.send_message, cfg)
+        except notifier.NotifierError as e:
+            log.error("telegram send failed (cycle=%s): %s", cycle_id, e)
+            _update_status(last_error=f"telegram: {e}")
+            # State NOT updated -> retry next cycle (commit-after-send discipline)
+            return state
+        state = decision.update_fn(state)
+        _update_status(last_alert_at=time.time())
+    elif decision.update_fn is not None:
+        # Silent-but-update case (within-window reset of cycles_absent)
+        state = decision.update_fn(state)
+
+    state = alerts.age_absent_issues(
+        state,
+        analysis.fingerprint if analysis.issue_present else None,
+        cfg.resolve_after_absent_cycles,
+    )
+    return state
+
+
+def _loop(cfg: Config) -> None:
+    state: dict = {}
+    cost_meter = CostMeter(rates=OPUS_47_RATES)
+    log.info("session started")
+    _update_status(running=True, cycles=0, last_alert_at=None, last_error=None, cost=0.0)
+    try:
+        while not _stop_event.is_set():
+            try:
+                state = cycle(state, cost_meter, cfg)
+            except Exception:
+                log.exception("unexpected error in cycle - continuing")
+            if _stop_event.wait(timeout=cfg.interval_seconds):
+                break
+    finally:
+        _update_status(running=False)
+        log.info("session stopped")
+
+
+def start_session(cfg: Config) -> None:
+    global _worker_thread
+    if _worker_thread is not None and _worker_thread.is_alive():
+        log.warning("start_session called but worker already running")
+        return
+    _stop_event.clear()
+    _worker_thread = threading.Thread(
+        target=_loop, args=(cfg,), daemon=True, name="screen-coach-loop"
+    )
+    _worker_thread.start()
+
+
+def stop_session() -> None:
+    global _worker_thread
+    _stop_event.set()
+    if _worker_thread is not None:
+        _worker_thread.join(timeout=5.0)
+        _worker_thread = None
+
+
+def _main() -> int:
+    from pathlib import Path
+    from src.logging_setup import install_logging
+    from src.config import load_config, ConfigError
+    from src.tray import run
+
+    install_logging()
+    try:
+        cfg = load_config(Path("config.yaml"))
+    except ConfigError as e:
+        log.error("config invalid: %s", e)
+        return 2
+
+    run(cfg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
