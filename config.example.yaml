@@ -1,0 +1,22 @@
+# Screen Coach configuration.
+# Copy this file to config.yaml and fill in your secrets.
+# config.yaml is gitignored — never commit real keys.
+
+provider: anthropic
+model: claude-opus-4-7
+
+# Anthropic API key from https://console.anthropic.com/
+api_key: sk-ant-REPLACE-ME
+
+# Telegram bot — see README.md for how to create one
+telegram_bot_token: 123456:REPLACE-ME
+telegram_chat_id: 0
+
+# Capture cadence and dedup behaviour (defaults match the design)
+interval_seconds: 90
+repeat_after_seconds: 360
+resolve_after_absent_cycles: 1
+
+# Screenshot processing
+capture_downscale_max_px: 1600
+jpeg_quality: 80
