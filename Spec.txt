@@ -1,0 +1,295 @@
+# Screen Coach: Build Specification
+
+A background tool for Windows that watches a live coding lesson and sends short, private alerts to the presenter's phone when something is going wrong.
+
+This document is the build brief. Hand it to Claude Code as the project specification.
+
+---
+
+## 1. Purpose
+
+During live Python demonstrations delivered over Google Meet, the teacher shares their whole desktop with students. Screen Coach runs invisibly on that desktop, takes a screenshot on a timer, sends it to a vision-capable language model, and pushes a one-line Telegram message to the teacher's phone when there is a problem with the code or a clear next step needed to move the demo forward (the demo goals are on the left of the screen and the terminal on the bottom, so the model can see what we are trying to do, and what might be going wrong).
+
+The teacher keeps their phone next to the monitor with the Telegram chat open and glances at it. Nothing the tool produces ever appears on the shared desktop.
+
+---
+
+## 2. Goals and non-goals
+
+### Goals
+- Catch python code mistakes (only if they will stop the code from running correctly, we're not looking for neatness).
+- Catch when a step from the on-screen plan has been skipped, or flag the next step needed to progress.
+- Be extremely glanceable: at most one short plain-text message per cycle.
+- Be invisible on screen: no window, no taskbar entry, no notifications drawn on the desktop - this should be entirely "stealthy" and privacy forward.
+- Be cheap and low maintenance.
+- Start and stop from a tray icon.
+
+### Non-goals (do not build these in v1)
+- No audio capture of any kind.
+- No feedback on style, naming, neatness, formatting, or efficiency.
+- No two-way chat with the Telegram bot.
+- No session logging or transcripts.
+- No linter or code execution in v1.
+
+---
+
+## 3. Key decisions and constraints
+
+| Area | Decision | Reasoning |
+|---|---|---|
+| OS | Windows only | Stated requirement. |
+| Editor | A code editor that runs as a webpage in Chrome; language taught is Python | The editor is browser-based, so its source text is not accessible to an external Python process. This is why v1 is vision-only. |
+| Monitors | Single monitor, whole desktop captured | Stated requirement. The lesson plan is also on screen, so one screenshot captures everything. |
+| Capture trigger | Fixed timer, no change detection | Stated preference for simplicity. I can also talk through other options here |
+| Capture interval | Configurable, default 90 seconds | The teacher gave two figures; the considered answer was "every minute or two, otherwise too much to keep up with", so default to 90s. 60 to 120 is the sensible range. |
+| Demo plan | Visible on the shared screen; the model reads it directly from the screenshot | No separate ingestion step. There is no reference solution, since projects are created live with students. |
+| Detection mode | General "watch and use judgement" | No reference code to diff against. |
+| What to alert on | Severe errors only (will cause a failure or block progress), plus skipped lesson-plan steps and the next step needed to progress | Explicitly not neatness or style. |
+| Runtime model | A cheap vision-capable model, provider swappable | Cost is a non-issue at this cadence (see section 9). |
+| Notifications | Telegram, one-way, plain text | Stated requirement. |
+| Control | System tray icon | Stated requirement. |
+| Build language | Python | Stated requirement But happy to be flexible on this  |
+
+### Honest caveats to set expectations
+- With no reference solution, the model is strong at catching outright errors (especially anything already showing an error message on screen) and reasonable at spotting a skipped plan step, but it cannot know the teacher's exact intent, so subtle logic errors may occasionally be missed. This is acceptable given the brief.
+- At a 90 to 120 second cadence, an alert can lag the mistake by up to one cycle. This matches the intended "by the way" style of nudge.
+
+---
+
+## 4. Architecture
+
+A single Python application with a timed loop, controlled by a tray icon.
+
+```
+                        +-------------------+
+   tray icon  --------> |   main loop       |
+  (start/stop)          |  (timer, 90s)     |
+                        +---------+---------+
+                                  |
+                  every cycle:    v
+        +-------------+    +--------------+    +---------------+
+        |  capture    | -> |  analyser    | -> |  alert        |
+        | (mss +      |    | (vision LLM, |    |  manager      |
+        |  Pillow)    |    |  JSON out)   |    | (dedup/repeat)|
+        +-------------+    +--------------+    +-------+-------+
+                                                       |
+                                            send? yes  v
+                                              +-----------------+
+                                              |  notifier       |
+                                              |  (Telegram Bot) |
+                                              +-----------------+
+```
+
+Stateless parts: capture and analyser. The model is called fresh each cycle with no memory of previous cycles. All continuity (which issues are still open) lives in the alert manager.
+
+---
+
+## 5. Component specifications
+
+### 5.1 Capture (`capture.py`)
+- Use `mss` to grab the full primary monitor.
+- Downscale with Pillow so the longest edge is at most `capture_downscale_max_px` (default 1600). Do not downscale aggressively: code text must stay legible to the model. If the editor font looks small in a test capture, the fix is to increase the editor font size during lessons, which also helps students.
+- Encode as JPEG at `jpeg_quality` (default 80) to keep payload and cost small.
+- Return raw image bytes plus a base64 string.
+- No frame differencing in v1. A `change_detection` toggle may be left as a stub for v2, default off.
+
+### 5.2 Analyser (`analyser.py`)
+- Exposes one function: `analyse(image_b64) -> Analysis`, where `Analysis` is a small dataclass with `issue_present: bool`, `type: str | None`, `message: str | None`, `fingerprint: str | None`.
+- Sends one API call per cycle: the system prompt (section 6) plus the screenshot.
+- Provider must be swappable via config (`provider`, `model`, `api_key`). Keep the provider-specific code isolated behind the `analyse` function so the rest of the app does not care which model is used.
+- Use the provider's native JSON / structured-output mode if available. Otherwise instruct strict JSON and parse defensively: strip Markdown code fences, parse, and on any parse failure treat the cycle as "no issue" and log a warning rather than crashing.
+- On API error or timeout: log, skip the cycle, continue. Never crash the loop.
+
+### 5.3 Alert manager (`alerts.py`)
+
+This is the part that keeps the tool glanceable while making sure a real problem is not missed. Implement the core as pure, unit-testable functions.
+
+State: an `open_issues` dictionary keyed by `fingerprint`. Each entry holds `message`, `type`, `last_alerted_at` (timestamp), and `cycles_absent` (counter).
+
+On each cycle, given the `Analysis` result:
+
+1. The model returns at most one issue per cycle (enforced by the prompt), to keep things minimally chatty.
+2. If an issue is present:
+   - If its `fingerprint` is **not** in `open_issues`: it is new. Send the alert. Add it to `open_issues` with `last_alerted_at = now`, `cycles_absent = 0`.
+   - If its `fingerprint` **is** in `open_issues`: it is still unresolved.
+     - If `now - last_alerted_at >= repeat_after_seconds` (default 360): send a reminder prefixed with `Still: `, then update `last_alerted_at`.
+     - Otherwise: stay silent, just reset `cycles_absent = 0`.
+3. For every entry in `open_issues` **not** reported this cycle: increment `cycles_absent`. If it reaches `resolve_after_absent_cycles` (default 1), remove it (the issue is considered resolved). If the same problem recurs later it will count as new again.
+4. At most one Telegram message is sent per cycle.
+
+This satisfies both requirements: minimally chatty, because a persistent issue is not re-sent every cycle; and "keep it there so I do not miss it", because the Telegram message persists in the chat history anyway, and an unresolved issue is resurfaced once every `repeat_after_seconds`.
+
+### 5.4 Notifier (`notifier.py`)
+- Telegram Bot API, `sendMessage` to a configured `chat_id`.
+- Plain text only.
+- One-way: the app does not read incoming messages in v1.
+- On send failure: retry once, then log and move on.
+- Provide a `send_test_message()` used by the tray "Send test alert" item.
+
+Telegram setup (document in the README, the teacher does this once):
+1. Message `@BotFather` on Telegram, create a bot, copy the bot token.
+2. Start a chat with the new bot and send it any message.
+3. Fetch `chat_id` by calling `https://api.telegram.org/bot<TOKEN>/getUpdates` and reading the `chat.id` field.
+4. Put the token and `chat_id` into `config.yaml`.
+
+### 5.5 Tray application (`tray.py`, entry point `main.py`)
+- Use `pystray` with a small icon (`assets/icon.png`).
+- Menu items: `Start session`, `Stop session`, `Send test alert`, `Status`, `Quit`.
+- `Status` shows: running or idle, last alert time, number of cycles run this session, and a rough running cost estimate.
+- The app has no main window, so it produces no taskbar entry. The tray icon is the only visible element, and the tray is not part of a shared-window stream.
+- Must run with no console window: launch via `pythonw.exe`, or package with PyInstaller using `--noconsole`.
+
+### 5.6 Config (`config.py`, `config.yaml`)
+- Load from `config.yaml`. Ship a `config.example.yaml`. Add `config.yaml` and any `.env` to `.gitignore`.
+- The API key and Telegram token live in this local file only. Never hard-code them, never commit them.
+- Validate on startup and fail fast with a clear message if a required field is missing.
+
+| Key | Default | Purpose |
+|---|---|---|
+| `provider` | `gemini` | Which LLM provider. |
+| `model` | (cheap vision model) | Model id. |
+| `api_key` | none | Provider API key. |
+| `telegram_bot_token` | none | From BotFather. |
+| `telegram_chat_id` | none | Teacher's chat id. |
+| `interval_seconds` | 90 | Capture cadence. |
+| `repeat_after_seconds` | 360 | Gap before an unresolved issue is resurfaced. |
+| `resolve_after_absent_cycles` | 1 | Cycles an issue must be absent before it is cleared. |
+| `capture_downscale_max_px` | 1600 | Longest edge of the sent image. |
+| `jpeg_quality` | 80 | JPEG compression. |
+
+---
+
+## 6. Runtime system prompt (draft)
+
+Pass this to the vision model each cycle, with the screenshot. Tune during Phase 2.
+
+```
+You are a silent coding assistant watching a screenshot of a live Python
+programming demo. The screen shows a browser-based code editor with Python
+code, a demo plan/list of objectives somewhere on screen (usually left), possibly a terminal or output area.
+
+Your job: decide whether there is ONE thing the teacher should be told about
+right now. Report only the single most important thing.
+
+Alert only when there is:
+- an error: code that will fail to run, code that is already showing an
+  error, or something that clearly blocks progress; OR
+- a skipped step from the demo plan, or the clear next step needed to move
+  the demo plan forward.
+
+Do NOT alert on style, naming, neatness, formatting, indentation preferences,
+or minor inefficiency. None of that matters.
+
+If there is nothing severe, stay silent.
+
+Be conservative. A false alert is worse than a missed one. When unsure, stay
+silent.
+
+Respond with ONLY a JSON object, no Markdown, no commentary:
+
+{
+  "issue_present": true | false,
+  "type": "error" | "next_step" | null,
+  "message": "string, 14 words or fewer, plain text, easy to undestand for a beginner, glanceable, no code blocks",
+  "fingerprint": "short-kebab-case-slug identifying this specific issue,
+                  kept identical across screenshots while the issue persists"
+}
+
+If issue_present is false, set type, message and fingerprint to null.
+The message must be short enough to act on at a glance, for example:
+"Missing colon at the end of the for loop." or
+"Next make a new class to sort the data"
+```
+
+---
+
+## 7. Project layout
+
+```
+screen-coach/
+  README.md
+  requirements.txt
+  config.example.yaml
+  config.yaml            <- gitignored
+  .gitignore
+  assets/
+    icon.png
+  src/
+    main.py              <- entry point, owns the tray and the loop
+    tray.py              <- tray icon and menu
+    capture.py           <- screenshot and preprocessing
+    analyser.py          <- vision model client, prompt, JSON parsing
+    alerts.py            <- alert manager (pure, testable)
+    notifier.py          <- Telegram sender
+    config.py            <- config loading and validation
+  tests/
+    test_alerts.py       <- unit tests for the alert manager logic
+```
+
+Suggested dependencies: `mss`, `Pillow`, `pystray`, `requests` (or `httpx`), `pyyaml`, and whichever LLM SDK matches the chosen provider (or raw HTTP via `requests`).
+
+---
+
+## 8. Build phases for Claude Code
+
+Build in this order. Each phase ends with a concrete test before moving on.
+
+**Phase 0: scaffold.** Project structure, `requirements.txt`, `config.py`, `config.example.yaml`, `.gitignore`. Done when config loads and validates.
+
+**Phase 1: capture.** `capture.py` grabs the desktop, downscales, encodes JPEG, and saves a test image to disk. Done when the saved image is produced and the Python code in it is clearly legible.
+
+**Phase 2: analyser.** `analyser.py` sends a saved screenshot to the vision model and prints the parsed JSON. Done when, on a real lesson screenshot, it correctly reports an error you deliberately introduced and stays silent on a clean screen. Tune the prompt here.
+
+**Phase 3: notifier.** `notifier.py` plus a standalone script that sends a test Telegram message. Done when the message arrives on the phone.
+
+**Phase 4: alert manager.** `alerts.py` with the dedup and persistence logic, plus `tests/test_alerts.py`. Done when unit tests cover: new issue alerts, persistent issue stays silent, persistent issue resurfaces after `repeat_after_seconds`, resolved issue clears.
+
+**Phase 5: main loop.** `main.py` wires capture, analyser, alerts and notifier on the timer. Done when a deliberate on-screen error produces exactly one Telegram alert within one cycle.
+
+**Phase 6: tray.** `tray.py` with start, stop, send test alert, status, quit. Done when the loop can be controlled entirely from the tray.
+
+**Phase 7: packaging.** Run windowless via `pythonw.exe`, or build a PyInstaller `--noconsole` executable. Write the README. Done when the tool runs with no console and no taskbar entry, and a full mock lesson behaves correctly end to end.
+
+---
+
+## 9. Cost
+
+At a 90-second interval the tool makes about 40 calls per hour. Each call sends one downscaled desktop screenshot (roughly 1,000 to 1,600 image tokens) plus a short prompt, and receives a tiny JSON reply.
+
+On a cheap vision-capable model this works out to a few pennies per teaching hour at most, far below the stated £15 ceiling. The budget is not a constraint. There is ample headroom to shorten the interval or move to a stronger model later if accuracy needs it.
+
+For the model itself, any current cheap vision-capable model is fine: Google's Gemini Flash or Flash-Lite tier, a small GPT tier, or Claude Haiku all read code from screenshots well. Pick one for v1 and keep `analyser.py` provider-agnostic so it can be swapped.
+
+NOTE TO DISCUSS: If we want the best possible code quality, should we not be using something more like Claude Opus? If we are using Opus 4.7 for this, how much would it cost to be running Opus for, say, 90 minutes at a 90-second interval, analysing images? 
+
+---
+
+## 10. Privacy and operational notes
+
+- Every cycle, a screenshot of the whole desktop is sent to a third-party API. That includes the demo plan and the student's work. Be comfortable with that, and keep anything you would not want sent (passwords, personal data, unrelated documents) off the screen during lessons.
+- The API key and Telegram token live only in the local gitignored `config.yaml`.
+- During screen sharing, turn on Windows Focus Assist and run Telegram only on the phone, not on the desktop. This stops any notification banner from appearing in the shared stream.
+- The tool draws nothing on screen and has no taskbar entry, so there is nothing for students to see.
+
+---
+
+## 11. Deferred to v2
+
+- **Linter hybrid.** A real linter or type-checker is more reliable than a vision model for code correctness, but it needs the editor's source text. Because the editor is a webpage, that requires a small Chrome extension to read the editor content and expose it to the app. Worth doing later if vision-only accuracy proves insufficient.
+- **Two-way Telegram.** Letting the teacher message the bot to ask a question mid-lesson.
+- **Change detection.** Skipping near-identical frames to cut cost further (cost is already negligible, so this is low priority).
+- **Passing the previous cycle's findings** to the model for steadier issue fingerprinting.
+- **Session log** for reviewing one's own teaching afterwards.
+
+---
+
+## 12. Acceptance criteria for v1
+
+- Runs from the tray with no console window and no taskbar entry.
+- Captures the full desktop every `interval_seconds`.
+- Sends at most one Telegram message per cycle.
+- A new issue produces an alert within one cycle.
+- A persistent unresolved issue is not repeated until `repeat_after_seconds` has passed, then is resurfaced once.
+- A resolved issue produces no further alerts.
+- Style and neatness issues never produce an alert.
+- An API or network error skips the cycle and is logged; the loop keeps running.

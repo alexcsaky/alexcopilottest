@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Secrets and local config
+config.yaml
+config.smoke.yaml
+.env
+.env.*
+
+# OS
+Thumbs.db
+desktop.ini
+
+# Logs (local only)
+*.log
+
+# Editor
+.vscode/
+.idea/
+
+# Temp captures during development
+tmp_capture.jpg
