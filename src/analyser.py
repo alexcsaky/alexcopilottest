@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from dataclasses import dataclass
 
 import anthropic
@@ -180,13 +181,30 @@ def _parse_response(raw: str, usage: Usage) -> Analysis:
 
 
 _client: anthropic.Anthropic | None = None
+_client_api_key: str | None = None
+_client_lock = threading.Lock()
 
 
 def _get_client(cfg: Config) -> anthropic.Anthropic:
-    global _client
-    if _client is None:
-        _client = anthropic.Anthropic(api_key=cfg.api_key, timeout=30.0)
-    return _client
+    """Return a cached Anthropic client, rebuilding if the api_key has changed.
+
+    Thread-safe via _client_lock. Recreating on api_key change supports the
+    stop/start workflow where the user may edit config.yaml between sessions.
+    """
+    global _client, _client_api_key
+    with _client_lock:
+        if _client is None or _client_api_key != cfg.api_key:
+            _client = anthropic.Anthropic(api_key=cfg.api_key, timeout=30.0)
+            _client_api_key = cfg.api_key
+        return _client
+
+
+def _reset_client_for_tests() -> None:
+    """Test-only helper to clear the cached client between tests."""
+    global _client, _client_api_key
+    with _client_lock:
+        _client = None
+        _client_api_key = None
 
 
 def analyse(image_b64: str, cfg: Config) -> Analysis:

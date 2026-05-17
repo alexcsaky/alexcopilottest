@@ -69,24 +69,26 @@ def cycle(state: dict, cost_meter: CostMeter, cfg: Config) -> dict:
         return state
 
     cost_meter.add(analysis.usage)
-    _update_status(
-        cycles=get_status().cycles + 1,
-        cost=cost_meter.total(),
-        last_error=None,
-    )
+    # Single lock acquisition: read + write atomically so cycles cannot be
+    # lost if a future change widens the threading model.
+    with _status_lock:
+        _status.cycles += 1
+        _status.cost = cost_meter.total()
+        _status.last_error = None
 
     decision = alerts.decide(analysis, state, time.time(), cfg.repeat_after_seconds)
 
     if decision.send_message is not None:
         try:
             notifier.send(decision.send_message, cfg)
+            state = decision.update_fn(state)
+            _update_status(last_alert_at=time.time())
         except notifier.NotifierError as e:
             log.error("telegram send failed (cycle=%s): %s", cycle_id, e)
             _update_status(last_error=f"telegram: {e}")
-            # State NOT updated -> retry next cycle (commit-after-send discipline)
-            return state
-        state = decision.update_fn(state)
-        _update_status(last_alert_at=time.time())
+            # State NOT updated on send failure -> retry next cycle
+            # (commit-after-send discipline). Fall through so absent issues
+            # still age normally even on failed-send cycles.
     elif decision.update_fn is not None:
         # Silent-but-update case (within-window reset of cycles_absent)
         state = decision.update_fn(state)

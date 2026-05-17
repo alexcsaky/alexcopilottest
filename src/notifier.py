@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 
 import requests
@@ -13,6 +14,15 @@ _TEST_MESSAGE = (
     "Screen Coach test alert - your phone is connected. "
     "Code fragments will look like `def insert(self, n):`"
 )
+
+# Anything that looks like a Telegram bot URL ("bot123456:ABC...") gets the
+# token scrubbed before it enters a log line, in case requests.RequestException
+# string forms include the URL.
+_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+
+
+def _scrub_token(s: str) -> str:
+    return _TOKEN_RE.sub("bot<REDACTED>", s)
 
 
 class NotifierError(Exception):
@@ -29,6 +39,7 @@ def _send(text: str, cfg: Config) -> None:
     }
     resp = requests.post(url, json=payload, timeout=10)
     if resp.status_code != 200:
+        # resp.text is the API response body, NOT the URL — safe to include.
         raise NotifierError(f"telegram {resp.status_code}: {resp.text[:200]}")
 
 
@@ -38,12 +49,13 @@ def send(text: str, cfg: Config) -> None:
         _send(text, cfg)
         return
     except (requests.RequestException, NotifierError) as e:
-        log.warning("telegram send failed, retrying once: %s", e)
+        log.warning("telegram send failed, retrying once: %s", _scrub_token(str(e)))
         time.sleep(1.0)
     try:
         _send(text, cfg)
     except (requests.RequestException, NotifierError) as e:
-        raise NotifierError(str(e)) from e
+        # Re-raise with the token scrubbed so any upstream logger is safe.
+        raise NotifierError(_scrub_token(str(e))) from None
 
 
 def send_test_message(cfg: Config) -> None:
