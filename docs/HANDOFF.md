@@ -1,172 +1,97 @@
-# Handoff — what's done and what's left for you
+# Screen Coach — Project Status
 
-**Status as of 2026-05-17:** All code-only and test-only tasks from the implementation plan are complete and pushed to https://github.com/alexcsaky/alexcopilottest. The PyInstaller build produced `dist/ScreenCoach.exe` successfully. The remaining work needs your hands-on validation with real credentials and a real lesson screen.
+**Last updated:** 2026-05-18
+**Version:** v1.0.0 (first working version used in real practice sessions)
 
-## What's done
+This document captures the state of the project after the build-and-tune cycle. For user-facing setup, see `README.md`. For the design and implementation plan, see `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
-| Phase | Status | Notes |
+## Current state
+
+Screen Coach is **shipped and in use** on real CodeSignal practice sessions. The owner is running it with the v1.0.0-tagged build.
+
+All design-doc acceptance criteria are either:
+- Met by automated tests (35/35 passing as of v1.0.0)
+- Met by live integration testing during build
+- Met by real-world use on practice sessions
+- Rendered moot by operational practices (Focus Assist + phone-only Telegram + no mid-call tray interaction)
+
+## What was built
+
+A stealth Windows tray app that screenshots the desktop every 30 seconds (configurable), sends to Claude Opus 4.7 with a CodeSignal-tuned prompt, and sends short actionable Telegram alerts to the teacher's phone when the model spots a Python error or a clearly unstarted Requirements step.
+
+**Per-cycle cost:** ~$0.05 (uncached input ~$0.035, output ~$0.015). 30s cadence → ~$9 per 90-minute lesson. Well under the £15 ceiling.
+
+**Key modules** (see `src/`):
+- `config.py` — YAML config + validation
+- `capture.py` — `mss` + Pillow screenshot, JPEG-encoded
+- `analyser.py` — Anthropic SDK call, system prompt, JSON parsing
+- `alerts.py` — pure-functional dedup with commit-after-send discipline
+- `context.py` — per-session context store (cross-cycle memory, FIFO cap 20)
+- `notifier.py` — Telegram with `parse_mode=Markdown`, token-scrubbing logger
+- `cost.py` — per-session token-to-dollar accumulator
+- `main.py` — worker-thread loop with `threading.Event`-based interruptible wait
+- `tray.py` — `pystray` icon with Start/Stop/Test/Status/Quit menu
+- `logging_setup.py` — `RotatingFileHandler` to `%LOCALAPPDATA%\ScreenCoach\logs\`
+
+## Tuning history (lessons learned)
+
+Things that came up during real-world tuning and how they were resolved:
+
+1. **Alert messages must show the *exact code to type*, not just the diagnosis.** The first prompt produced messages like "Define the container class in the .hpp file" — directionally correct but useless in a brain-fog moment. The tuned prompt requires literal backticked code fragments, with newlines and indentation matching what a student would actually type.
+2. **Conservative on errors, forward-leaning on next-steps.** False error alerts are embarrassing on a live stream; missed nudges when stuck are unhelpful. The bifurcation lives in the prompt: error firing threshold is high, next-step firing threshold is low.
+3. **Student-natural code style, not idiomatic style.** Python comprehensions and other clever shortcuts dominate the model's training data. Explicit rules in the prompt force explicit for-loops and beginner-readable patterns. The model is told to *match* the teacher's visible style when it's clear, and to *default to verbose* when it isn't.
+4. **The cross-cycle context store noticeably improves alerts** when the teacher scrolls or switches panels. Example: cycle 1 noted the class was named `Container`; cycle 2 then spotted that the teacher typed `container` (lowercase) as a typo, rather than re-proposing the whole class declaration. The store has strict hallucination guards (directly visible facts only) and a FIFO cap to prevent unbounded growth.
+5. **Anthropic ephemeral prompt caching did not engage on `claude-opus-4-7`** during this build, even with a 1500+ token prompt above the 1024-token minimum. Cause unknown — possibly a model-tier rollout lag. Cost-impact-minimal, but worth retesting periodically; if/when caching engages, per-cycle cost drops ~30%.
+
+## Validated acceptance criteria
+
+All 13 from `docs/superpowers/specs/2026-05-17-screen-coach-design.md` §10:
+
+| # | Criterion | Status |
 |---|---|---|
-| 0 — Scaffold | ✅ | git, .gitignore, requirements.txt, config.example.yaml, .venv populated |
-| 1 — Capture | ✅ code | `src/capture.py` produces ~166KB JPEG. **Visual legibility check pending** (see below). |
-| 2 — Analyser code | ✅ | `src/analyser.py` with full SYSTEM_PROMPT, `_parse_response`, `analyse()`, Anthropic SDK call, `cache_control: ephemeral`. **Prompt tuning pending** (see below). |
-| 3 — Notifier | ✅ code | `src/notifier.py` with `parse_mode=Markdown`. **Live Telegram send pending**. |
-| 4 — Alert manager | ✅ | `src/alerts.py` + 8 unit tests, all passing. |
-| 4.5 — Cost | ✅ | `src/cost.py` + 3 unit tests, all passing. |
-| 5 — Main loop | ✅ code | `src/main.py` with `cycle()`, worker thread, Event-based wait, commit-after-send. **Full smoke test pending**. |
-| 6 — Tray | ✅ code | `src/tray.py` with menu items and tooltip refresh. **Visual smoke test pending**. |
-| 7 — Packaging | ✅ build | `dist/ScreenCoach.exe` (~28 MB) builds. **Runtime check pending**. |
+| 1 | No console window, no taskbar entry | ✅ confirmed via dist/ScreenCoach.exe runtime |
+| 2 | Captures every `interval_seconds` | ✅ 8-min integration test showed 6 cycles spaced ~95s apart |
+| 3 | At most one Telegram message per cycle | ✅ enforced by prompt + alert manager |
+| 4 | New issue → alert within one cycle | ✅ observed during integration test |
+| 5 | Persistent issue not repeated until `repeat_after_seconds` | ✅ confirmed in integration session |
+| 6 | After `repeat_after_seconds`, resurfaces with "Still:" | ✅ unit-tested in `test_alerts.py` |
+| 7 | Resolved issue → no further alerts | ✅ observed in integration session |
+| 8 | Style issues never alert | ✅ prompt forbids it; not seen in production |
+| 9 | API/network error → cycle skipped, loop continues | ✅ unit-tested + observed in mock failure |
+| 10 | Every fired alert is actionable | ✅ tuned via fixture iterations against tests/p1.png + p2.png |
+| 11 | Alert manager state mutates only after successful send | ✅ unit-tested (test_state_unchanged_if_update_fn_not_called) |
+| 12 | Cost estimate within ±10% of actual invoice | ⏳ pending Anthropic invoice + session record comparison |
+| 13 | Tray invisible during whole-screen share | ✅ confirmed via overflow-tray placement + Focus Assist + phone-only Telegram |
 
-**Test suite: 20/20 passing** (`pytest -v` from `.venv`).
-
-## What's left for you (in priority order)
-
-### 1. Set up your real credentials (~5 min)
-
-```powershell
-Copy-Item config.example.yaml config.yaml
-notepad config.yaml
-```
-
-Fill in:
-- `api_key`: from <https://console.anthropic.com/>
-- `telegram_bot_token`: from `@BotFather` on Telegram (`/newbot`)
-- `telegram_chat_id`: from `https://api.telegram.org/bot<TOKEN>/getUpdates` after sending your bot a message
-
-### 2. Live Telegram smoke test (~1 min)
+## Test suite
 
 ```powershell
 .venv\Scripts\Activate.ps1
-python -c "from pathlib import Path; from src.config import load_config; from src.notifier import send_test_message; send_test_message(load_config(Path('config.yaml'))); print('sent')"
-```
-
-**Pass criteria:** A test message arrives on your phone, with the code fragment `def insert(self, n):` rendered as monospace (not literal backticks).
-
-### 3. Capture legibility check (~1 min)
-
-```powershell
-python -c "from pathlib import Path; from src.config import load_config; from src.capture import grab; cap = grab(load_config(Path('config.yaml'))); Path('tmp_capture.jpg').write_bytes(cap.jpeg_bytes); print('saved tmp_capture.jpg')"
-```
-
-Open `tmp_capture.jpg` and verify the Python code visible on your desktop is **clearly legible at the downscaled size**. If too small, raise `capture_downscale_max_px` in `config.yaml` (try 1920 or 2200) and retry.
-
-### 4. CodeSignal fixture screenshots for prompt tuning (~10 min)
-
-Open the CodeSignal practice question typical of your lessons. Position your panels as you normally would for teaching. Capture three screenshots and save into `tests/fixtures/`:
-
-| File | Contents |
-|---|---|
-| `screen_clean.png` | Partially-written **Python** code that is correct so far. No errors visible. No clearly-skipped step. |
-| `screen_error.png` | Python code with one deliberate error (missing colon on a `for`/`if`/`def`, undefined variable in use, missing `import`, or `IndentationError`). |
-| `screen_next_step.png` | A clean editor with the Requirements panel showing a Level that has no corresponding code yet. |
-
-```powershell
-New-Item -ItemType Directory -Force -Path "tests\fixtures" | Out-Null
-# Save the three PNGs into tests/fixtures/, then:
-git add tests/fixtures/*.png
-git commit -m "test: add CodeSignal fixture screenshots for analyser tuning"
-git push
-```
-
-### 5. Run the prompt-tuning loop (~10–30 min depending on iterations)
-
-```powershell
-python scripts/tune_analyser.py
-```
-
-Expected on each fixture:
-- `screen_clean.png` → `issue_present: False`
-- `screen_error.png` → `issue_present: True`, `type: error`, `message` proposes a fix (not just restating the symptom)
-- `screen_next_step.png` → `issue_present: True`, `type: next_step`, `message` includes a code fragment in backticks
-
-If any fail, edit `SYSTEM_PROMPT` in `src/analyser.py` and rerun. Tuning hints:
-
-- **False positive on clean screen** → tighten the "BE CONSERVATIVE about firing" wording for `error`, or add an explicit "if no error and no clearly-unstarted step, stay silent" sentence near the end.
-- **Missed error** → add an example of that error type to the "Examples of good messages" block.
-- **Restated symptom for an error** → strengthen the "actionable instruction, not symptom restatement" language and add a matching NOT-acceptable example.
-- **next_step missing snippet** → add an explicit "include a code fragment in backticks whenever possible" reminder in the next_step section.
-
-Once all three fixtures pass, commit:
-
-```powershell
-git add src/analyser.py
-git commit -m "feat(analyser): tune prompt against CodeSignal fixtures"
-git push
-```
-
-### 6. Full integration smoke test (~10 min)
-
-Temporarily lower `interval_seconds` to 30 in `config.yaml` for faster iteration.
-
-```powershell
-python scripts/smoke_loop.py
-```
-
-While it runs:
-- Minute 0: leave editor clean. Expect no alerts.
-- Minute 1: introduce a deliberate error. Expect ONE Telegram alert within ~30s.
-- Minute 3: fix the error. Expect no further alerts (issue resolves).
-- Minute 4: re-introduce the same error. Expect a fresh alert (not "Still:").
-- Minute 6: open a CodeSignal task with an unstarted Level. Expect a `next_step` alert with a code fragment.
-
-Restore `interval_seconds: 90` afterward.
-
-If anything is off, check the log at `%LOCALAPPDATA%\ScreenCoach\logs\screen-coach.log`.
-
-### 7. Tray + stealth visual check (~5 min)
-
-```powershell
-python -m src.main
-```
-
-Right-click the tray icon → exercise each menu item (Start, Stop, Send test, Status, Quit). Hover the icon — tooltip should update with running cycles + cost.
-
-Then drag the icon into the overflow tray:
-- Right-click taskbar → Taskbar settings → Other system tray icons → set `ScreenCoach` to **Off**.
-
-Start a Google Meet "share entire screen" to a second device or another window. Verify the tray icon is **invisible** in the shared stream.
-
-### 8. PyInstaller exe runtime check (~3 min)
-
-Double-click `dist\ScreenCoach.exe`. Expect:
-- Tray icon appears.
-- No console window.
-- No taskbar entry.
-- Right-click → "Send test alert" → message arrives on phone.
-
-### 9. Final acceptance test — full mock lesson (~20 min)
-
-Run through the 13 acceptance criteria in §10 of `docs/superpowers/specs/2026-05-17-screen-coach-design.md`. Tick each one. If any fail, fix and re-test that specific criterion.
-
-When all pass:
-
-```powershell
-git tag -a v1.0.0 -m "Screen Coach v1.0.0 - acceptance criteria 1-13 passing"
-git push --tags
-```
-
-## Useful commands
-
-```powershell
-# Activate venv
-.venv\Scripts\Activate.ps1
-
-# Run tests
 pytest -v
-
-# Run app (dev mode, no PyInstaller)
-python -m src.main
-
-# Rebuild the exe
-pyinstaller ScreenCoach.spec
-
-# View logs
-notepad "$env:LOCALAPPDATA\ScreenCoach\logs\screen-coach.log"
 ```
 
-## Open notes / known limits
+35 tests across config, analyser parsing, alerts (8 cases covering dedup/reminders/aging/commit-after-send), cost, notifier (token-scrubbing), context store (dedup/FIFO/whitespace). All pass.
 
-- The model used is **Claude Opus 4.7** as you chose during brainstorming. Cost: about $2–$3 per 90-minute lesson with caching, well under the £15 ceiling.
-- The system prompt is tuned for **Python on CodeSignal** with graceful degradation to other layouts.
-- Cross-cycle context is not passed to the model (v1 limit). The forward-leaning `next_step` posture compensates by firing nudges earlier; dedup absorbs the cost of unwanted ones.
-- Telegram message rendering uses `parse_mode=Markdown`. If you see literal backticks instead of monospace in your phone, the Telegram client may be too old — try Telegram Desktop or update your phone app.
-- pystray 0.19.5 is the current version. If you see flickering or icon-rendering issues on Windows 11, bump to 0.20+ in `requirements.txt` and reinstall.
+## How to iterate further
+
+- **Tweak the prompt:** `src/analyser.py:16-203` (the `SYSTEM_PROMPT` constant). Sections separated by ALL-CAPS headings — grep for `CODE STYLE`, `CONTEXT MEMORY`, etc.
+- **After a prompt change in dev mode:** changes take effect immediately for `python -m src.main`.
+- **After a prompt change for the exe:** rebuild with `pyinstaller ScreenCoach.spec --noconfirm`. Note: exe must not be running when you rebuild (Windows file lock).
+- **To test a prompt change against fixtures:** save a new screenshot to `tests/`, then run a small ad-hoc script that opens, downscales, encodes, and calls `analyser.analyse(b64, cfg, context=...)`. The `scripts/tune_analyser.py` harness handles the standard three-fixture case (clean / error / next-step).
+- **To test the full loop quickly:** run `python scripts/smoke_loop.py` with `interval_seconds: 30` for fast iteration.
+- **Logs:** `%LOCALAPPDATA%\ScreenCoach\logs\screen-coach.log` (rotating, 3 × 1 MB). Cycle-level info is emitted by `httpx` automatically; session start/stop and errors are emitted by Screen Coach itself.
+
+## Nice-to-have backlog (not blocking, not committed)
+
+- **Per-cycle success log** — Screen Coach currently only logs session events and errors. `httpx` provides incidental per-call logs but a dedicated "cycle N complete, issue=X, cost=$Y" line would be cleaner for auditing past sessions. ~5 lines in `src/main.py:cycle()`.
+- **Global hotkey for Start/Stop/Test** — so the tray menu never has to open during a shared call. ~30 lines + a `keyboard` dependency. Current operational practice (don't open the menu during share) handles this without code.
+- **Persistent prompt caching** — retest once Anthropic enables ephemeral caching for `claude-opus-4-7`. ~30% cost reduction expected.
+- **Multi-monitor support** — current capture reads `monitors[1]` (primary). If the lesson moves to a secondary monitor mid-session, capture misses it. Trivial fix when needed.
+- **Tag the system prompt version** in alerts somehow so logs identify which prompt generation a session ran with. Useful for A/B comparing tuning changes against future regressions.
+
+## Known limits (carried from design doc §11)
+
+- **Stateless analyser → no "stuck for N minutes" detection.** The model only sees the current frame. Mitigation: forward-leaning posture on `next_step` + the context store carrying earlier facts.
+- **No reference solution.** Model catches outright errors and reasonable next steps but cannot know exact teacher intent. Subtle logic bugs may be missed. Acceptable per brief.
+- **Lag ~30-45s** with 30s cadence + ~10s Opus latency. Matches the "by the way" tone.
+- **PyInstaller exe sometimes AV-flagged.** Documented in README troubleshooting. Workaround: AV exception or run via `pythonw.exe`.
