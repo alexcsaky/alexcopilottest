@@ -139,6 +139,37 @@ def stop_session() -> None:
         _worker_thread = None
 
 
+def _find_config() -> "Path | None":
+    """Look for config.yaml in standard locations.
+
+    Search order:
+      1. ./config.yaml (cwd) - dev convenience
+      2. <exe_dir>/config.yaml - portable bundle alongside ScreenCoach.exe
+      3. %LOCALAPPDATA%/ScreenCoach/config.yaml - Windows-standard user config
+    Returns the first match, or None if nothing is found.
+    """
+    import os
+    import sys
+    from pathlib import Path
+
+    candidates: list[Path] = []
+    candidates.append(Path.cwd() / "config.yaml")
+    if getattr(sys, "frozen", False):
+        # Bundled by PyInstaller; sys.executable points at the exe itself
+        candidates.append(Path(sys.executable).resolve().parent / "config.yaml")
+    else:
+        # Dev: look in the project root (parent of the src/ package)
+        candidates.append(Path(__file__).resolve().parent.parent / "config.yaml")
+    appdata = os.environ.get("LOCALAPPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "ScreenCoach" / "config.yaml")
+
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
 def _main() -> int:
     from pathlib import Path
     from src.logging_setup import install_logging
@@ -146,11 +177,20 @@ def _main() -> int:
     from src.tray import run
 
     install_logging()
-    try:
-        cfg = load_config(Path("config.yaml"))
-    except ConfigError as e:
-        log.error("config invalid: %s", e)
+    cfg_path = _find_config()
+    if cfg_path is None:
+        log.error(
+            "config.yaml not found. Looked in: cwd, exe directory, "
+            "and %%LOCALAPPDATA%%/ScreenCoach/. Copy config.example.yaml to "
+            "one of these locations and fill in your secrets."
+        )
         return 2
+    try:
+        cfg = load_config(cfg_path)
+    except ConfigError as e:
+        log.error("config invalid (%s): %s", cfg_path, e)
+        return 2
+    log.info("loaded config from %s", cfg_path)
 
     run(cfg)
     return 0
