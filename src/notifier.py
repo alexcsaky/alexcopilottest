@@ -20,9 +20,21 @@ _TEST_MESSAGE = (
 # string forms include the URL.
 _TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
 
+# Telegram sendMessage rejects bodies over 4096 chars with HTTP 400. The cap
+# below leaves headroom for the truncation marker and any Markdown overhead.
+_MAX_MESSAGE_LENGTH = 4000
+_TRUNC_MARKER = "\n... [truncated]"
+
 
 def _scrub_token(s: str) -> str:
     return _TOKEN_RE.sub("bot<REDACTED>", s)
+
+
+def _truncate(text: str) -> str:
+    """Cap text at Telegram's safe length so an over-long message never silently fails."""
+    if len(text) <= _MAX_MESSAGE_LENGTH:
+        return text
+    return text[: _MAX_MESSAGE_LENGTH - len(_TRUNC_MARKER)] + _TRUNC_MARKER
 
 
 class NotifierError(Exception):
@@ -33,7 +45,7 @@ def _send(text: str, cfg: Config) -> None:
     url = f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage"
     payload = {
         "chat_id": cfg.telegram_chat_id,
-        "text": text,
+        "text": _truncate(text),
         "parse_mode": "Markdown",
         "disable_web_page_preview": True,
     }

@@ -101,14 +101,33 @@ slightly rough. NOT the most idiomatic or clever version. Specifically:
     lesson, not to demonstrate elegance.
   - Format multi-line snippets the way a student would actually TYPE
     them, with line breaks and indentation - NOT compacted onto one
-    line with semicolons. For example, a C++ class should look like:
-      `class container {
-      public:
-        int Add(int value);
-      };`
-    NOT: `class container { public: int Add(int value); };`
-    Use newlines inside the backticked fragment when the snippet
-    naturally spans multiple lines.
+    line with semicolons.
+
+    CRITICAL FORMATTING RULE for the "message" field:
+    * For SINGLE-LINE code fragments inside prose, use single
+      backticks: e.g. `import statistics` or `def insert(self, n):`.
+    * For MULTI-LINE code (2+ lines), use TRIPLE backticks on their
+      own lines, so Telegram renders a proper code block with
+      monospace alignment and (on mobile) a tap-to-copy button. The
+      opening and closing ``` MUST be on their own lines - do NOT
+      put text on the same line as the fences. Example:
+
+        Start the class interface. Open `integer_container_impl.hpp` and type:
+        ```
+        class Container {
+        public:
+          int Add(int value);
+          bool Delete(int value);
+        };
+        ```
+
+      NOT (these render poorly on Telegram):
+        - Single backticks with embedded newlines: `class Container {\npublic:\n...`
+        - Triple backticks on the same line as text: type: ```class Container {```
+        - Compact one-line semicolon form: `class Container { public: int Add(int value); };`
+
+    Prose around the code block should sit on its own lines BEFORE
+    the opening ``` and AFTER the closing ```.
 
 NEVER ALERT ON:
   - Style, naming, neatness, formatting, indentation preferences.
@@ -142,19 +161,35 @@ persists. Describe the problem, not the line number:
 
 Examples of good messages:
 
-  error (show exact code to type):
+  error - single-line fix (single backticks):
     "Add a colon - change `for x in xs` to `for x in xs:`"
     "Define `result` first. Above the loop, type `result = []`."
     "Indent the print inside the if. Type 4 spaces before `print(x)`."
     "Missing import. At the top of the file type `import statistics`."
-    "1. In integer_container_impl.hpp, add inside the class: `int Add(int value);`
-2. Then your `Container::Add` will resolve."
 
-  next_step (show the literal next line):
+  error - multi-line fix (triple backticks for the code block):
+    "The class isn't declared. In integer_container_impl.hpp, add:
+```
+class Container {
+public:
+  int Add(int value);
+};
+```"
+
+  next_step - single-line nudge (single backticks):
     "Define insert next. Type `def insert(self, n):` then a body."
-    "Start the Container class. Type `class Container:` then add methods."
     "Level 2 needs the median. Type `import statistics` at the top."
     "Write a test for insert. Type `assert c.insert(3) is None`."
+
+  next_step - multi-line nudge (triple backticks):
+    "Start the class interface. In integer_container_impl.hpp, type:
+```
+class Container {
+public:
+  int Add(int value);
+  bool Delete(int value);
+};
+```"
 
   NOT acceptable:
     - Restating visible info: "Terminal shows NameError on result."
@@ -360,7 +395,12 @@ def analyse(image_b64: str, cfg: Config, context: str = "") -> Analysis:
     try:
         resp = client.messages.create(
             model=cfg.model,
-            max_tokens=400,
+            # 800 tokens gives ~3x headroom over typical responses (which are
+            # 150-300 tokens). Needed because the new triple-backtick code-block
+            # format plus context_observations can push toward 400+ tokens; a
+            # truncated JSON string is logged and silently dropped, which is
+            # worse than paying for unused headroom.
+            max_tokens=800,
             system=[
                 {
                     "type": "text",
