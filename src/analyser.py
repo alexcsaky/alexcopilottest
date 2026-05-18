@@ -27,6 +27,20 @@ resized or hidden):
   - BOTTOM: a Terminal / Unit Tests panel that shows output, tracebacks,
     and test pass/fail results.
 
+CONTEXT MEMORY (incoming side)
+The user message may include a "Context from earlier in this lesson"
+text block BEFORE the screenshot. Treat it as a running notebook of
+facts observed in previous cycles - things like the Requirements text,
+file names, examples table values. Use it to:
+  - Identify which Level the teacher is on if the Requirements panel
+    is scrolled off-screen.
+  - Recall which files exist in the project even if the file tree is
+    collapsed.
+  - Spot regressions (e.g. a method that was visible earlier has been
+    deleted or broken in this cycle).
+The current screenshot is AUTHORITATIVE. If it contradicts the
+context block, trust the screenshot.
+
 TWO KINDS OF ALERT - they have different thresholds, but BOTH must be
 ACTIONABLE. Never just restate what is already visible on screen
 (e.g. "Terminal shows NameError"). The teacher can read the screen.
@@ -102,10 +116,12 @@ OUTPUT - JSON only, no Markdown wrapper, no commentary, no code fence:
   "issue_present": true | false,
   "type": "error" | "next_step" | null,
   "message": "1-2 short sentences, up to ~40 words. ALWAYS show the literal code to type in backticks. May use newlines and '1.' / '2.' for two-step fixes. The teacher will type it themselves - never say 'copy' or 'paste'. Keep snippets short so typing is faster than reaching for the clipboard.",
-  "fingerprint": "kebab-case slug describing the underlying problem"
+  "fingerprint": "kebab-case slug describing the underlying problem",
+  "context_observations": ["new fact 1", "new fact 2", ...]
 }
 
-If issue_present is false, set type, message, and fingerprint to null.
+If issue_present is false, set type, message, and fingerprint to null
+(but context_observations is still produced - see rules below).
 
 The fingerprint must be STABLE across screenshots while the same issue
 persists. Describe the problem, not the line number:
@@ -134,6 +150,42 @@ Examples of good messages:
     - Saying paste: "Copy this in: ..." / "Paste `class Container:`"
     - Fancy code unlike the lesson's style: "Use `[x*2 for x in xs]`"
       when the editor has been writing explicit for-loops.
+
+CONTEXT MEMORY (outgoing side) - context_observations rules
+The context_observations field is a list of NEW facts you directly
+observed in THIS screenshot that are worth remembering for later
+cycles. They will be appended to the running context and shown back to
+you in future cycles.
+
+CRITICAL RULES - read carefully:
+  - ONLY facts you can directly READ from the current screenshot.
+  - NEVER infer, guess, hypothesise, or hallucinate.
+  - NEVER carry over knowledge from your training (e.g. don't write
+    "the C++ container should support O(log n) median" unless that
+    exact phrase is visible).
+  - Skip facts that were already in the incoming context block -
+    the consumer dedupes, but you save tokens by not repeating.
+  - An empty list is GOOD when nothing new is on screen. Do not pad.
+  - 0-5 observations per cycle is typical. More than 5 means you are
+    almost certainly inferring rather than observing.
+  - Prefer short, declarative facts. One sentence each.
+
+GOOD observations (directly visible):
+  - "Level 1 requires implementing Add(int value) and Delete(int value)."
+  - "Files in project: integer_container_impl.cpp, .hpp, level_1_tests.cpp, sandbox_tests.cpp, utility.cpp, main.cpp, Makefile."
+  - "Examples table shows: add(1), add(2), delete(1) -> container [2]."
+  - "Editor active file: integer_container_impl.cpp."
+  - "Terminal showed 'no member named Add in Container' at 19:33."
+
+BAD observations (do NOT produce these):
+  - "The user is probably struggling with X" - inference
+  - "The lesson is about data structures" - too generic
+  - "Level 3 will require sorting" - guess about unseen content
+  - "Container should be efficient" - inference from domain knowledge
+  - "Add likely returns void" - guess; if not directly visible, skip
+
+If the field is missing entirely, the consumer defaults to an empty
+list - so always include it as [] when you have nothing to add.
 """
 
 
@@ -151,6 +203,7 @@ class Analysis:
     message: str | None
     fingerprint: str | None
     usage: Usage
+    context_observations: tuple[str, ...] = ()
 
 
 class AnalyserAPIError(Exception):
@@ -160,9 +213,30 @@ class AnalyserAPIError(Exception):
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
 
-def _no_issue(usage: Usage) -> Analysis:
+def _no_issue(usage: Usage, observations: tuple[str, ...] = ()) -> Analysis:
     return Analysis(
-        issue_present=False, type=None, message=None, fingerprint=None, usage=usage
+        issue_present=False,
+        type=None,
+        message=None,
+        fingerprint=None,
+        usage=usage,
+        context_observations=observations,
+    )
+
+
+def _extract_observations(data: dict) -> tuple[str, ...]:
+    """Pull the context_observations list from a parsed response, defensively.
+
+    Missing field, wrong type, or non-string elements all degrade to a
+    smaller (or empty) tuple — never raises.
+    """
+    raw_obs = data.get("context_observations")
+    if not isinstance(raw_obs, list):
+        return ()
+    return tuple(
+        item.strip()
+        for item in raw_obs
+        if isinstance(item, str) and item.strip()
     )
 
 
@@ -183,13 +257,15 @@ def _parse_response(raw: str, usage: Usage) -> Analysis:
         log.warning("analyser response is not a JSON object")
         return _no_issue(usage)
 
+    observations = _extract_observations(data)
+
     issue_present = data.get("issue_present")
     if not isinstance(issue_present, bool):
         log.warning("issue_present missing or wrong type")
-        return _no_issue(usage)
+        return _no_issue(usage, observations)
 
     if not issue_present:
-        return _no_issue(usage)
+        return _no_issue(usage, observations)
 
     type_ = data.get("type")
     message = data.get("message")
@@ -197,13 +273,13 @@ def _parse_response(raw: str, usage: Usage) -> Analysis:
 
     if type_ not in ("error", "next_step"):
         log.warning("type missing or invalid: %r", type_)
-        return _no_issue(usage)
+        return _no_issue(usage, observations)
     if not isinstance(message, str) or not message.strip():
         log.warning("message missing or empty")
-        return _no_issue(usage)
+        return _no_issue(usage, observations)
     if not isinstance(fingerprint, str) or not fingerprint.strip():
         log.warning("fingerprint missing or empty")
-        return _no_issue(usage)
+        return _no_issue(usage, observations)
 
     return Analysis(
         issue_present=True,
@@ -211,6 +287,7 @@ def _parse_response(raw: str, usage: Usage) -> Analysis:
         message=message.strip(),
         fingerprint=fingerprint.strip(),
         usage=usage,
+        context_observations=observations,
     )
 
 
@@ -241,17 +318,37 @@ def _reset_client_for_tests() -> None:
         _client_api_key = None
 
 
-def analyse(image_b64: str, cfg: Config) -> Analysis:
+def analyse(image_b64: str, cfg: Config, context: str = "") -> Analysis:
     """Send one screenshot to the configured Anthropic model.
+
+    `context` is an optional accumulated-context block (from SessionContext)
+    that gets prepended to the user message before the image. The model is
+    instructed to treat it as background and trust the current screenshot
+    if they conflict.
 
     Returns an Analysis (issue_present=False on any parse failure).
     Raises AnalyserAPIError on API/network/timeout failures.
     """
     client = _get_client(cfg)
+
+    user_content: list[dict] = []
+    if context.strip():
+        user_content.append({"type": "text", "text": context})
+    user_content.append(
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": image_b64,
+            },
+        }
+    )
+
     try:
         resp = client.messages.create(
             model=cfg.model,
-            max_tokens=200,
+            max_tokens=400,
             system=[
                 {
                     "type": "text",
@@ -259,21 +356,7 @@ def analyse(image_b64: str, cfg: Config) -> Analysis:
                     "cache_control": {"type": "ephemeral"},
                 }
             ],
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/jpeg",
-                                "data": image_b64,
-                            },
-                        }
-                    ],
-                }
-            ],
+            messages=[{"role": "user", "content": user_content}],
         )
     except anthropic.APIError as e:
         raise AnalyserAPIError(str(e)) from e

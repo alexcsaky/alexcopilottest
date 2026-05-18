@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from src import capture, analyser, alerts, notifier
 from src.config import Config
+from src.context import SessionContext
 from src.cost import CostMeter, OPUS_47_RATES
 
 log = logging.getLogger(__name__)
@@ -46,11 +47,18 @@ def _update_status(**kwargs) -> None:
             setattr(_status, k, v)
 
 
-def cycle(state: dict, cost_meter: CostMeter, cfg: Config) -> dict:
+def cycle(
+    state: dict,
+    cost_meter: CostMeter,
+    cfg: Config,
+    session_ctx: SessionContext,
+) -> dict:
     """Run one capture -> analyse -> decide -> send sequence.
 
     Each stage has its own error fence; no exception escapes this function.
-    State is mutated only AFTER a successful Telegram send.
+    State is mutated only AFTER a successful Telegram send. The
+    session_ctx accumulates context_observations from the model and
+    re-injects them on the next call.
     """
     cycle_id = uuid4().hex[:6]
 
@@ -62,7 +70,7 @@ def cycle(state: dict, cost_meter: CostMeter, cfg: Config) -> dict:
         return state
 
     try:
-        analysis = analyser.analyse(cap.b64, cfg)
+        analysis = analyser.analyse(cap.b64, cfg, context=session_ctx.to_prompt_text())
     except analyser.AnalyserAPIError as e:
         log.warning("analyser API error (cycle=%s): %s", cycle_id, e)
         _update_status(last_error=f"analyser: {e}")
@@ -75,6 +83,18 @@ def cycle(state: dict, cost_meter: CostMeter, cfg: Config) -> dict:
         _status.cycles += 1
         _status.cost = cost_meter.total()
         _status.last_error = None
+
+    # Accumulate context observations BEFORE acting on the alert decision.
+    # SessionContext handles dedup, whitespace filtering, and FIFO eviction.
+    if analysis.context_observations:
+        before = len(session_ctx)
+        session_ctx.add(analysis.context_observations)
+        added = len(session_ctx) - before
+        if added > 0:
+            log.info(
+                "cycle=%s added %d context observation(s), total=%d",
+                cycle_id, added, len(session_ctx),
+            )
 
     decision = alerts.decide(analysis, state, time.time(), cfg.repeat_after_seconds)
 
@@ -104,19 +124,20 @@ def cycle(state: dict, cost_meter: CostMeter, cfg: Config) -> dict:
 def _loop(cfg: Config) -> None:
     state: dict = {}
     cost_meter = CostMeter(rates=OPUS_47_RATES)
+    session_ctx = SessionContext()
     log.info("session started")
     _update_status(running=True, cycles=0, last_alert_at=None, last_error=None, cost=0.0)
     try:
         while not _stop_event.is_set():
             try:
-                state = cycle(state, cost_meter, cfg)
+                state = cycle(state, cost_meter, cfg, session_ctx)
             except Exception:
                 log.exception("unexpected error in cycle - continuing")
             if _stop_event.wait(timeout=cfg.interval_seconds):
                 break
     finally:
         _update_status(running=False)
-        log.info("session stopped")
+        log.info("session stopped (final context observations: %d)", len(session_ctx))
 
 
 def start_session(cfg: Config) -> None:
